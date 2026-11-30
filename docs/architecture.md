@@ -1,123 +1,207 @@
-# Architecture
+# Approved Architecture — DOC-001: Document Version Tracker
 
-## 1. Overview
-This architecture is intentionally minimal and aligned to the documented requirement set. The solution consists of a single FastAPI application and a focused automated test layer that validates the contract of the GET /version endpoint without setting APP_ENV or APP_REGION.
+**Revision status:** Approved with Conditions following R3; stakeholder dispositions were recorded on 2026-11-19. Implementation verification remains pending.  
+**Reviews:** `DOC-001-DR-R2` outcome **Changes Required**; `DOC-001-DR-R3` outcome **Approved with Conditions**.  
+**Requirements:** Approved by the user; see [requirements.md](./requirements.md).  
+**Approved decisions:** API delivery, JSON persistence, the API/runtime contract below, version-history behavior, IST timestamps, validation rules, store lifecycle, local-filesystem ownership, TASK-005 storage-path validation policy B, and error mappings.  
+**Review independence:** The R3 outcome is preserved. The stakeholder dispositions below are not represented as a new independent design review.
 
-This is sufficient for FR-1 through FR-6 and supports NFR-2 (reliability), NFR-3 (performance), and NFR-4 (maintainability). No additional services or infrastructure are introduced because the requirement does not call for them.
+## 1. Overview and Architecture Drivers
 
-## 2. Architectural Principles
-- Keep the application small and standard: a single FastAPI service with a small, explicit response contract.
-- Validate environment-default behavior explicitly in tests, instead of depending on deployment-time assumptions.
-- Favor direct endpoint testing over broader integration or orchestration layers where the requirement is scoped to one endpoint.
+The DOC-001 capability is a local HTTP API backed by a JSON store. Its API, document service, timestamp handling, and persistence are separate from the existing repository-scanning CLI and GitHub integration.
 
-## 3. Components
+The main drivers are:
 
-### 3.1 FastAPI Application
-The FastAPI application exposes the GET /version endpoint and returns a JSON payload with the keys version, environment, and region.
+- Create documents at version 1; increment versions on accepted content updates (FR-001–FR-003).
+- Record accepted content-update timestamps in IST and return newest-first history (FR-004–FR-005).
+- Reject empty content with a validation message (FR-006).
+- Preserve the user-approved API and JSON choices while defining deterministic behavior and safe store lifecycle rules.
+- Keep the service loopback-only unless scope and security are explicitly changed.
 
-Design decision:
-- Use the existing FastAPI service as the runtime boundary for /version.
-- Keep configuration reading in the application layer so the default environment values are sourced from the app’s standard config/default behavior.
+No performance, availability, recovery-time, retention, or capacity targets are specified.
 
-Why this fits the requirements:
-- FR-1 requires the test suite to exercise the GET /version endpoint.
-- FR-3 requires the endpoint to return HTTP 200 in the test environment.
-- FR-4 requires the JSON payload to include version, environment, and region.
-- FR-5 requires default values to be environment = "development" and region = "local" when APP_ENV and APP_REGION are unset.
+## 2. Context and High-Level Architecture
 
-One-line reason: The requirement is explicitly about the endpoint contract of a FastAPI app, so a single application component is the simplest design that satisfies it.
+```mermaid
+flowchart LR
+    Client[Local API client] -->|HTTP + JSON over loopback| API[DOC-001 API]
+    API --> Service[Document service]
+    Service --> Repo[JSON repository]
+    Repo --> Store[(JSON store)]
 
-Alternative considered: A separate config microservice or wrapper layer. Rejected because the requirement is endpoint-scoped and does not justify additional components or coordination.
+    subgraph Existing capability
+        CLI[Repository-scanning CLI] --> Scanner[Repository scanner]
+        Scanner --> Output[Project documentation output]
+    end
+```
 
-### 3.2 Test Layer (pytest + TestClient)
-The automated test layer runs the FastAPI app in-process using the test client with APP_ENV and APP_REGION deliberately unset before the application is created or imported.
+The API adds document tracking only. It does not integrate with, replace, or change the existing scanner.
 
-Design decision:
-- Use a single, focused endpoint test that issues a GET /version request and asserts both the HTTP status and the JSON payload.
-- Clear APP_ENV and APP_REGION before app creation/import so the default configuration path is exercised consistently.
-- Restore the environment after the test to avoid cross-test leakage.
-- Validate the payload contract strictly: required keys must be present, expected values must match the default contract, and the JSON structure must be correct.
-- Keep the test isolated to the default-config scenario.
+```mermaid
+flowchart TB
+    Client --> Router[FastAPI routes and request validation]
+    Router --> Service[Document service]
+    Service --> Clock[IST timestamp provider]
+    Service --> Mutex[In-process mutation mutex]
+    Mutex --> Repo[JSON repository]
+    Repo --> Temp[Same-directory temporary file]
+    Temp -->|replace success| Store[(Configured JSON store)]
+    Repo -.->|read/write/replace failure| Service
+    Service -->|503 STORE_UNAVAILABLE| Router
+    Router -->|400 / 422 / 404 / 409 / 503 / 500 JSON response| Client
 
-Why this fits the requirements:
-- FR-1 and FR-6 require the test to be focused on the /version contract and suitable for CI.
-- FR-2 requires the test to run with APP_ENV and APP_REGION unset.
-- FR-3 requires the status code to be 200.
-- FR-4 and FR-5 require the exact keys and expected default values.
-- NFR-2 requires the test to consistently catch regressions.
-- NFR-4 requires the test to remain readable and maintainable.
+    Process[Single API process] -->|exclusive OS lock held for lifetime| LockFile[Adjacent lock file]
+    LockFile -.->|lock unavailable: exit before serving| StartupError[Startup failure]
+    Process --> Init[Explicit store initialization and versioned marker]
+    Init -.->|missing, mismatched, or corrupt state| StartupError
+    Temp -.->|write or replacement failure| Service
+    Process --> PathValidation[Validate configured store path]
+    PathValidation -.->|unset, non-absolute, missing, non-file, or detectable network path| StartupError
+```
 
-One-line reason: A direct contract test is the simplest way to validate the endpoint behavior without adding unnecessary test infrastructure.
+## 3. Components and Responsibilities
 
-Alternative considered: A bash script or manual validation only. Rejected because the requirement requires automated regression coverage in CI, and a structured test framework is easier to maintain and run consistently.
+| Component | Responsibility |
+|---|---|
+| HTTP/API layer | Parse requests, validate API shape, return the defined HTTP/JSON contract |
+| Request validation | Reject malformed fields, empty or whitespace-only titles, and empty or whitespace-only content |
+| Document service | Create version 1, check document existence and expected version, append accepted content changes |
+| Timestamp provider | Produce a timezone-aware IST timestamp |
+| JSON repository | Validate the store, construct candidate state, and persist it using replacement |
+| Process ownership | Acquire an OS-level exclusive lock before serving and serialize in-process mutations |
+| Existing repository scanner | Continue independently |
 
-### 3.3 CI Execution
-The test is executed in the standard CI pipeline for the project.
+## 4. Approved API Contract
 
-Design decision:
-- Ensure the /version test is part of the normal automated test run for every change.
+The API uses REST-style HTTP with JSON. It does not add title updates, deletion, restoration, comparison, sharing, or authentication.
 
-Why this fits the requirements:
-- FR-6 requires the test to be suitable for CI validation.
-- NFR-2 requires consistent detection of regressions.
+| Operation | Request | Success |
+|---|---|---|
+| `POST /api/v1/documents` | `{"title": string, "content": string}` | `201 Created`; document ID, title, current version `1` |
+| `PUT /api/v1/documents/{document_id}/content` | `{"content": string, "expected_version": integer}` | `200 OK`; ID, `changed`, current version, `updated_at` |
+| `GET /api/v1/documents/{document_id}/versions` | No body | `200 OK`; version number and timestamp entries in descending version order |
 
-One-line reason: This keeps the contract validation automatic and reduces the chance of regressions being missed.
+A server-generated UUID identifies a document. `expected_version` is required for content updates; a stale value returns `409 VERSION_CONFLICT` without a change. It does not provide multi-process consistency.
 
-Alternative considered: Manual verification before release only. Rejected because the requirement explicitly states that the endpoint contract should be detected early in CI.
+Confirmed deterministic behavior:
 
-## 4. Interaction Flow
-1. CI starts the test suite.
-2. The test process launches the FastAPI app in test mode with APP_ENV and APP_REGION unset.
-3. The test sends a GET request to /version.
-4. The FastAPI app returns a JSON payload with version, environment, and region.
-5. The test asserts HTTP 200 and validates the defaults: environment = "development" and region = "local".
+- Malformed JSON: `400 INVALID_JSON`.
+- Invalid shape, missing fields, wrong types, extra fields, invalid ID syntax, or invalid `expected_version`: `422 VALIDATION_ERROR`.
+- Empty or whitespace-only title: `422 VALIDATION_ERROR`, message `Title must not be empty.`
+- Empty or whitespace-only content on creation or update: `422 VALIDATION_ERROR`, message `Content must not be empty.`
+- Other submitted content is stored without trimming.
+- For a structurally valid update, check document existence before comparing `expected_version`: a nonexistent document returns `404 DOCUMENT_NOT_FOUND`.
+- `expected_version` is required. If it differs from the current version, return `409 VERSION_CONFLICT` and make no change.
+- Submitting content identical to the current content is a no-op: `200`, `changed: false`, unchanged version, and `updated_at: null`. It does not append a version or claim an update timestamp.
+- A changed content update returns `200`, `changed: true`, the incremented version, and the new update timestamp.
+- An invalid request never changes state.
+- Missing, corrupt, or mismatched store/marker state fails closed at startup; store read, write, or replacement failures return `503 STORE_UNAVAILABLE` when the API is running.
+- Unexpected failures return `500 INTERNAL_ERROR` with a generic message.
 
-This flow satisfies FR-1 through FR-6 and supports NFR-2 and NFR-4.
+Errors use the JSON envelope `{"error":{"code":"...","message":"..."}}`. Error details must not disclose document content, filesystem paths, stack traces, or secrets. Automatic write retries are not used.
 
-## 5. Data and Configuration
-- Configuration source: environment variables, with default values applied when APP_ENV and APP_REGION are unset.
-- Expected defaults: environment = "development"; region = "local".
-- Response contract: JSON object containing version, environment, and region.
-- Test execution pattern: APP_ENV and APP_REGION are cleared before app creation/import and restored after execution to avoid cross-test contamination.
-- Validation pattern: Assert exact keys, expected values, and proper JSON structure rather than only a loose success check.
+## 5. Data and Persistence Architecture
 
-This matches FR-2, FR-4, and FR-5 exactly. No additional persistence or configuration service is required because the requirement does not call for one.
+JSON persistence is **Approved**.
 
-## 6. Quality Attributes
+The JSON store has documents keyed by ID. A document has a title, current version, and version entries containing a version number, content snapshot, and timestamp. Version 1's timestamp records creation time; subsequent timestamps record accepted content updates. Timestamps are timezone-aware IST and are displayed in ISO 8601 form with `+05:30`. History is returned newest-first and exposes only each version number and timestamp; previous content snapshots are retained but are not returned by the history endpoint.
 
-### Security
-- No secrets or credentials are required for the endpoint contract test.
-- This directly supports NFR-1.
+Titles are immutable after creation. No title-update endpoint is provided. Snapshots are retained without automatic pruning; no restore or comparison operation is included.
 
-### Reliability
-- The test checks the exact response contract that is expected to remain stable.
-- This directly supports NFR-2.
+### Safe initialization, deletion, and corruption policy
 
-### Performance
-- The test is a single, lightweight endpoint call and does not introduce meaningful runtime overhead.
-- This directly supports NFR-3.
+- **TASK-005 storage-scope policy (B — Approved):** `DOC_SYNC_STORE_PATH` must be configured by the operator with an absolute local filesystem path. The supported storage scope is the local filesystem.
+- Startup must reject the configured path when `DOC_SYNC_STORE_PATH` is unset, the path is not absolute, the path is missing or is not a regular file, or the path is a known/detectable UNC or remote/network path. The startup failure must be fail-closed and must not silently initialize or accept the store.
+- Detectable network/remote paths include, at minimum, OS-recognized UNC and remote storage locations. Detection is platform and capability dependent; a mounted network filesystem that cannot be reliably identified by the implementation is unsupported by the approved scope but may not be automatically detectable. It must not be claimed or represented as detected.
+- Operators must configure local storage explicitly. Mounted network filesystems remain an operational limitation: they are not supported, and unknown mounted network storage cannot be guaranteed to be rejected. This limitation must be visible in startup documentation and failure handling.
+- File access relies on the operating-system account's permissions. This policy does not claim protection against all network mounts or storage devices that cannot be reliably classified.
+- Normal API startup **never creates an absent store**. An absent configured store causes startup to fail closed; if detected while running, store-dependent operations return 503.
+- First use requires a separate explicit initialization action. It creates an empty store only if neither the store nor initialization marker exists; normal startup never initializes automatically. The exact command interface is an implementation detail.
+- A versioned marker adjacent to the store records initialization. Missing, mismatched, corrupt, or unsupported store/marker state fails closed; neither state is silently adopted or reset.
+- Corrupt JSON, unsupported schema, invalid records, and replacement failures fail closed. They never trigger store recreation or overwrite.
+- If both store and marker are externally deleted, the service cannot distinguish first use from data loss. It still does not auto-initialize; explicit initialization cannot restore lost history.
+- Automated backup and recovery are deferred. No automatic backup or deletion is performed; data loss may be unrecoverable.
 
-### Maintainability
-- The architecture keeps the scope narrow: one app and one focused test.
-- This directly supports NFR-4.
+### Approved replacement strategy and limits
 
-## 7. Out of Scope / Explicitly Not Included
-- No database or queue infrastructure.
-- No additional microservices.
-- No broad endpoint test expansion beyond the /version contract.
-- No production logic changes outside the existing app behavior for /version.
+For mutations, construct and validate the candidate state, write UTF-8 JSON to a temporary file in the store directory, flush and sync the file where supported, then replace the store. On POSIX, sync the containing directory after replacement where supported. Windows replacement and directory-entry durability have different constraints; Python does not provide a uniform guarantee for every crash scenario. Read, write, flush, sync, and replacement failures map to `503 STORE_UNAVAILABLE`.
 
-These exclusions are consistent with the original requirement and the scope defined in the requirements document.
+Same-directory replacement can reduce partial-file risk but is **not** a database transaction or universal durability guarantee. Filesystem, OS, storage-device, and power-loss behavior may affect results. Whole-file rewrites mean cost and size grow with retained history.
 
-## 8. Gaps / Not Found
-- Specific deployment environment details: Not Found.
-- CI system type: Not Found.
-- Exact app module structure: Not Found.
-- Additional endpoint contracts beyond /version: Not Found.
+## 6. Single-Process Ownership and Deployment
 
-The architecture intentionally avoids guessing where the requirement does not provide sufficient information.
+The process limit is one cooperating API process on supported local storage:
 
-## 9. Change Log
-- 2026-11-16: Updated the test-layer design to explicitly clear APP_ENV and APP_REGION before app creation/import and restore them afterwards. Reason: accepted finding ARCH-01; this ensures the default-config path is actually being validated.
-- 2026-11-16: Added a stricter payload validation requirement to the test design: required keys, expected types, and structure checks. Reason: accepted finding ARCH-02; this protects against false positives from malformed or incomplete JSON responses.
-- 2026-11-16: Declined to add log-hygiene requirements in this architecture. Reason: rejected finding ARCH-03; the requirement is not necessary for this small, focused endpoint test and would broaden scope without a corresponding requirement.
+- Before loading the store or accepting requests, acquire an exclusive OS lock on a stable lock file associated with the canonical store path; hold it for the process lifetime.
+- Use Windows `msvcrt` locking on Windows and POSIX `fcntl.flock` on POSIX. A second cooperating process that cannot acquire the lock exits before serving.
+- Keep an in-process mutex for concurrent mutation requests.
+- Derive the lock path from the canonical configured store location and do not remove the lock file during service. Platform path aliases may undermine assumptions; canonicalization must use platform path facilities and be tested.
+- Network/shared filesystems and non-cooperating external writers are unsupported; the lock does not prevent external writes.
+
+**Approved runtime:** FastAPI with Uvicorn, one worker, no reload, bound to `127.0.0.1`. Uvicorn is not currently declared in `requirements.txt`, and the application entry point is not yet implemented; adding a compatible pinned version and entry point are implementation work.
+
+Startup command, **not currently runnable** until the module and configuration exist:
+
+```text
+python -m uvicorn src.doc_sync_api:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Set `DOC_SYNC_STORE_PATH` before startup. Loopback-only binding is not authentication; do not expose the unauthenticated API remotely without a separate security decision.
+
+## 7. Updated ADRs
+
+| ADR | Decision | Status |
+|---|---|---|
+| ADR-001 — Delivery interface | Use the approved JSON API contract in section 4. | **Approved** |
+| ADR-002 — Persistence | Use JSON persistence with retained snapshots and no automatic pruning. | **Approved** |
+| ADR-003 — Timestamp representation | Store timezone-aware IST timestamps; display ISO 8601 with `+05:30`; timestamp version 1 at creation. | **Approved** |
+| ADR-004 — Version history | Retain snapshots; expose only version numbers and timestamps in newest-first history. | **Approved** |
+| ADR-005 — API framework/runtime | Use FastAPI and Uvicorn; one worker, loopback binding, required store-path configuration. | **Approved** |
+| ADR-006 — JSON writes and ownership | Candidate-state writes, same-directory replacement, lifetime OS lock, in-process mutex; local filesystem only. | **Approved** |
+| ADR-007 — Network binding | Bind to `127.0.0.1`; remote access needs a separate security decision. | **Approved** |
+| ADR-008 — Initialization | Require explicit initialization and a versioned marker; fail closed on missing, mismatched, corrupt, or unsupported state. | **Approved** |
+| ADR-009 — TASK-005 store-path validation | Support absolute local regular files only; reject unset, non-absolute, missing/non-file, and detectable UNC/remote paths at startup; treat unidentifiable mounted network filesystems as an unsupported operational limitation. | **Approved** |
+
+JSON does not provide database transactions. ADR-006 has filesystem-dependent durability and no protection from non-cooperating writers. ADR-008 cannot restore data if both store and marker are deleted.
+
+## 8. Responses to Review Findings
+
+- **DR-008 — API contract:** Confirmed deterministic mappings include missing-document precedence, required `expected_version`, unchanged-content no-op, whitespace validation, and exact validation messages.
+- **DR-010 — Missing store/deletion and durability:** Normal startup no longer treats a missing file as an empty store. Initialization is explicit and marked; missing, unmarked, and corrupt state fail closed. Replacement limits are documented. Backup and recovery are deferred.
+- **DR-011 — Single-process enforcement:** One Uvicorn worker, an OS-level exclusive lifetime lock, and an in-process mutex are approved. Only local filesystems are supported; non-cooperating writers remain unsupported.
+- **DR-013 — ASGI runtime:** FastAPI and Uvicorn are approved. Uvicorn dependency declaration and the ASGI module remain implementation work; the target is not yet runnable.
+- **TASK-005 — Store-path validation:** Startup applies policy B: unset, non-absolute, missing/non-file, and known/detectable UNC or remote paths are rejected. Unknown mounted network filesystems are not claimable as detected and remain an unsupported operational limitation; operators must configure local storage.
+
+DR-001 and DR-002 are resolved within the approved API and JSON directions and their documented limitations. DR-009, DR-014, and DR-017–DR-020 have stakeholder dispositions recorded in the updated design-review report. DR-015 and DR-016 are addressed by the approved labels and diagrams. R3 remains the independent review outcome; no new independent review is claimed.
+
+## 9. Requirement Traceability
+
+| Requirement | Architecture coverage | Confirmed behavior |
+|---|---|---|
+| FR-001 / AC-001, AC-006 | `POST`, validator, document service, JSON repository | Empty or whitespace-only titles are rejected |
+| FR-002 / AC-001 | Document service and persisted version model | Version 1 has a creation timestamp |
+| FR-003 / AC-002, AC-007 | `PUT`, required expected version, serialized mutation | Identical-content updates are no-ops |
+| FR-004 / AC-003 | Timestamp provider and version entry | IST display is ISO 8601 with `+05:30` |
+| FR-005 / AC-004 | History endpoint sorted by descending version | Snapshots retained; history exposes metadata only |
+| FR-006 / AC-005 | Validation and `422 VALIDATION_ERROR` response | Whitespace-only content is rejected |
+
+## 10. Risks, Dependencies, and Open Decisions
+
+| Risk / dependency | Impact and treatment |
+|---|---|
+| Whole-file JSON writes and retained history | Size and write cost grow; snapshots are not automatically pruned. |
+| Filesystem/OS durability variation | Verify supported local filesystems; do not claim database-grade durability. |
+| Store or marker deletion | Prior state may be lost; backup/recovery is deferred and no automatic reset occurs. |
+| Lock limitations | Platform path aliases and non-cooperating writers can bypass assumptions; shared/network filesystems are unsupported. |
+| TASK-005 storage-scope detection | Known UNC/remote paths are rejected at startup, but mounted network filesystems that cannot be reliably identified are not automatically detectable. Operators must configure local storage; unknown network mounts remain an unsupported operational limitation. |
+| Local unauthenticated API | Local callers may access documents; preserve loopback-only scope. |
+| Runtime and entry point are not present | Uvicorn is undeclared and the approved module is not implemented; startup requires these to exist. |
+| No reliability/performance targets | Quantitative suitability cannot be claimed. |
+
+**Deferred or implementation-level items:** Backup/recovery policy is deferred; automatic backup and pruning are not provided. The Uvicorn dependency pin, API entry point, and exact explicit-initialization command are implementation details. Filesystem crash durability varies by platform. Requirements and architecture approval labels reflect the recorded approvals.
+
+## 11. Design Review Preparation
+
+Implementation must verify API precedence and no-op behavior; marker lifecycle; failure behavior for missing, corrupt, and partially replaced stores; Windows/POSIX locking and replacement assumptions; Uvicorn startup; loopback binding; and FR-to-architecture traceability. It must also verify TASK-005 startup rejection of unset, non-absolute, missing/non-file, and detectable UNC/remote paths, while avoiding any claim that unknown mounted network filesystems were detected. The design-review outcome remains R3 Approved with Conditions; no additional independent review has been performed.
+
+**Gate:** Architecture decisions and conditions are recorded for implementation planning. Any further architecture change requires user approval.
