@@ -24,20 +24,6 @@ Scan a local repository (the current directory by default):
 python -m src.doc_sync .
 ```
 
-Scan a GitHub repository using `owner/name`:
-
-```shell
-python -m src.doc_sync owner/name
-```
-
-```shell
-python -m src.doc_sync owner/name --output docs/PROJECT_DOC.md
-```
-
-The generated document contains Name, Description, Languages, Dependencies,
-Entry Points, How to Run, and Last Commit sections. Missing values are written
-as `Not Found`.
-
 ## Agent Workflow
 
 The workspace also provides a Copilot orchestrator for the project SDLC
