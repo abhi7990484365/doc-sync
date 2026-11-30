@@ -30,11 +30,6 @@ Scan a GitHub repository using `owner/name`:
 python -m src.doc_sync owner/name
 ```
 
-GitHub mode writes `docs/PROJECT_DOC.md` under the current working directory.
-Set `GITHUB_TOKEN` in the environment to authenticate API requests; public
-repositories can be read without a token. You can choose a different output
-location with `--output`:
-
 ```shell
 python -m src.doc_sync owner/name --output docs/PROJECT_DOC.md
 ```
